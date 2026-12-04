@@ -195,6 +195,7 @@ button:active {
 
   width: 100%;
   aspect-ratio: 1 / 1;
+  container-type: inline-size;
 
   background: #bbada0;
 
@@ -442,6 +443,32 @@ button:active {
   background: #edc22e;
   color: white;
   font-size: 38px;
+}
+
+/* 2048を超えても、値ごとの色と桁数に合う文字サイズを保つ。 */
+.tile.tile-high {
+  background: var(--tile-color, hsl(var(--tile-hue), 50%, 30%));
+  color: #fff;
+  font-size: min(38px, calc(26vw / var(--tile-digits)), calc(180px / var(--tile-digits)));
+}
+
+body.dark-mode .tile.tile-high {
+  background: var(--tile-color-dark, hsl(var(--tile-hue), 45%, 24%));
+  color: #fff;
+}
+
+.n4096   { --tile-color: #00856a; --tile-color-dark: #006550; }
+.n8192   { --tile-color: #007f9e; --tile-color-dark: #006078; }
+.n16384  { --tile-color: #326db6; --tile-color-dark: #28558e; }
+.n32768  { --tile-color: #684cad; --tile-color-dark: #513b89; }
+.n65536  { --tile-color: #aa4487; --tile-color-dark: #823467; }
+.n131072 { --tile-color: #b64c58; --tile-color-dark: #8e3b47; }
+
+@supports (font-size: 1cqw) {
+  .tile.tile-high {
+    /* 盤面幅からマスの幅を求め、数字の左右に余白を残す。 */
+    font-size: min(38px, calc((100cqw - 50px) * 0.4 / var(--tile-digits)));
+  }
 }
 
 
@@ -1367,6 +1394,19 @@ document.addEventListener(
        タイル作成
     ========================= */
 
+    function setTileValue(element, value) {
+      element.className = "tile n" + value;
+      element.textContent = value;
+
+      if (value > 2048) {
+        element.classList.add("tile-high");
+        // 個別の配色がない大きな値にも、段階ごとに異なる色を用意する。
+        const level = Math.round(Math.log2(value)) - 12;
+        element.style.setProperty("--tile-hue", (166 + level * 37) % 360);
+        element.style.setProperty("--tile-digits", String(value).length);
+      }
+    }
+
     function createTileElement(
       value,
       row,
@@ -1380,12 +1420,7 @@ document.addEventListener(
         );
 
 
-      element.className =
-        "tile n" + value;
-
-
-      element.textContent =
-        value;
+      setTileValue(element, value);
 
 
       const position =
@@ -2213,13 +2248,7 @@ document.addEventListener(
                 item.mergedInto;
 
 
-              target.element.textContent =
-                target.value;
-
-
-              target.element.className =
-                "tile n" +
-                target.value;
+              setTileValue(target.element, target.value);
 
 
               const position =
