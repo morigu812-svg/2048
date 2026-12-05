@@ -302,6 +302,12 @@ button:active {
   pointer-events: auto;
 }
 
+.tile.undo-animating {
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+.tile.undo-ghost { z-index: 1; }
+
 
 /* =========================
    新しいタイル
@@ -853,6 +859,8 @@ document.addEventListener(
     const SIZE = 4;
 
     const MOVE_TIME = 135;
+    const UNDO_TIME = 190;
+    const UNDO_EASING = "cubic-bezier(0.22, 0.61, 0.36, 1)";
 
     /*
      * 正しい暗証番号
@@ -942,6 +950,7 @@ document.addEventListener(
     let moving = false;
     // 新規ゲーム・読み込み・巻き戻し後に、古い移動処理を反映しない。
     let gameRevision = 0;
+    let undoMotion = null;
 
 
     /*
@@ -1122,6 +1131,7 @@ document.addEventListener(
       }
 
       aiStop();
+      cancelUndoMotion();
       gameRevision++;
       boardData = createEmptyBoard();
       tileLayer.innerHTML = "";
@@ -1160,7 +1170,7 @@ document.addEventListener(
     }
 
 
-    function restoreSnapshot(snapshot) {
+    function restoreSnapshot(snapshot, animate = false) {
       if (!snapshot || !Array.isArray(snapshot.board) || snapshot.board.length !== SIZE) return false;
       for (const row of snapshot.board) {
         if (!Array.isArray(row) || row.length !== SIZE) return false;
@@ -1169,13 +1179,19 @@ document.addEventListener(
         }
       }
       if (!Number.isSafeInteger(snapshot.score) || snapshot.score < 0 || !Number.isInteger(snapshot.deleteUses) || snapshot.deleteUses < 0 || snapshot.deleteUses > MAX_DELETE_USES) return false;
+      cancelUndoMotion();
       gameRevision++;
-      boardData = createEmptyBoard();
-      tileLayer.innerHTML = "";
-      for (let row = 0; row < SIZE; row++) {
-        for (let col = 0; col < SIZE; col++) {
-          const value = snapshot.board[row][col];
-          if (value !== null) boardData[row][col] = { value: value, element: createTileElement(value, row, col, false) };
+      if (animate) {
+        restoreBoardWithMotion(snapshot, boardData);
+      } else {
+        moving = false;
+        boardData = createEmptyBoard();
+        tileLayer.innerHTML = "";
+        for (let row = 0; row < SIZE; row++) {
+          for (let col = 0; col < SIZE; col++) {
+            const value = snapshot.board[row][col];
+            if (value !== null) boardData[row][col] = { value: value, element: createTileElement(value, row, col, false) };
+          }
         }
       }
       score = snapshot.score;
@@ -1187,13 +1203,217 @@ document.addEventListener(
 
     function undoLastMove() {
       if (gameMode !== "standard" || !undoSnapshot || moving) return false;
-      if (!restoreSnapshot(undoSnapshot)) return false;
+      if (!restoreSnapshot(undoSnapshot, true)) return false;
       undoSnapshot = null;
       moveQueue = [];
       deleteMode = false;
       saveCurrentGame();
       updateUndoButton();
       return true;
+    }
+
+    function undoPositions() {
+      const step = getCellSize() + 10;
+      return Array.from({ length: 16 }, (_, i) => ({ x: i % 4 * step, y: Math.floor(i / 4) * step }));
+    }
+
+    function undoTransform(position) {
+      return "translate3d(" + position.x + "px, " + position.y + "px, 0)";
+    }
+
+    function getUndoLayout(snapshot, current) {
+      const before = snapshot.board.flat().map(value => value || 0);
+      const directions = ["left", "right", "up", "down"];
+      const candidates = [];
+      const choices = directions.includes(snapshot.direction) ? [snapshot.direction] : directions;
+      for (const direction of choices) {
+        const moved = Array(16).fill(0), groups = new Map();
+        for (let line = 0; line < 4; line++) {
+          const cells = Array.from({ length: 4 }, (_, offset) =>
+            direction === "left" ? line * 4 + offset :
+            direction === "right" ? line * 4 + 3 - offset :
+            direction === "up" ? offset * 4 + line : (3 - offset) * 4 + line);
+          const occupied = cells.filter(index => before[index]);
+          let target = 0;
+          for (let index = 0; index < occupied.length; index++) {
+            const origins = [occupied[index]];
+            if (before[occupied[index]] === before[occupied[index + 1]]) origins.push(occupied[++index]);
+            const destination = cells[target++];
+            moved[destination] = origins.reduce((sum, origin) => sum + before[origin], 0);
+            groups.set(destination, origins);
+          }
+        }
+        if (moved.every((value, index) => value === before[index])) continue;
+        let spawns = 0, matches = true;
+        for (let index = 0; index < 16; index++) {
+          if (moved[index] === current[index]) continue;
+          if (moved[index] || (current[index] !== 2 && current[index] !== 4)) { matches = false; break; }
+          spawns++;
+        }
+        if (matches && spawns === 1) candidates.push(groups);
+      }
+      // 古いセーブの方向が一意に分からない場合は、変わったタイルだけをフェードで戻す。
+      return candidates.length === 1 ? candidates[0] : null;
+    }
+
+    function undoMotionIsCurrent(job) {
+      return undoMotion === job && job.revision === gameRevision && job.board === boardData;
+    }
+
+    function cancelUndoMotion() {
+      const job = undoMotion;
+      undoMotion = null;
+      if (!job) return;
+      clearTimeout(job.timer);
+      for (const frame of job.frames) cancelAnimationFrame(frame);
+      for (const animation of job.animations) {
+        animation.onfinish = null;
+        animation.cancel();
+      }
+      for (const element of job.ghosts) element.remove();
+    }
+
+    function finishUndoMotion(job) {
+      if (!undoMotionIsCurrent(job)) return;
+      undoMotion = null;
+      clearTimeout(job.timer);
+      for (const frame of job.frames) cancelAnimationFrame(frame);
+      const positions = undoPositions();
+      const elements = [];
+      // 回転・リサイズが途中に入っても、現在のマス幅にそろえてから次の手を受け付ける。
+      boardData.flat().forEach((tile, index) => {
+        if (!tile) return;
+        const element = tile.element, position = positions[index];
+        element.style.transition = "none";
+        element.style.setProperty("--x", position.x + "px");
+        element.style.setProperty("--y", position.y + "px");
+        element.style.transform = undoTransform(position);
+        element.style.opacity = "1";
+        element.classList.remove("undo-animating");
+        elements.push(element);
+      });
+      for (const animation of job.animations) {
+        animation.onfinish = null;
+        animation.cancel();
+      }
+      for (const element of job.ghosts) element.remove();
+      // 最後の位置を一度だけまとめて確定し、通常移動のtransitionへ戻す。
+      void tileLayer.offsetWidth;
+      for (const element of elements) {
+        element.style.transition = "";
+        element.style.animation = "";
+        element.style.opacity = "";
+      }
+      moving = false;
+      updateUndoButton();
+      processQueue();
+    }
+
+    function startUndoMotion(tracks, ghosts) {
+      const job = {
+        revision: gameRevision, board: boardData, tracks, ghosts: Array.from(ghosts),
+        animations: [], frames: [], timer: null, pending: tracks.length
+      };
+      undoMotion = job;
+      moving = true;
+      for (const element of ghosts) element.classList.add("undo-ghost");
+      for (const track of tracks) {
+        const element = track.element;
+        // 合体・出現の途中でも、その時点の見た目を逆移動の開始位置にする。
+        element.classList.remove("new", "merge");
+        element.classList.add("undo-animating");
+        element.style.transition = "none";
+        element.style.animation = "none";
+        element.style.transform = track.from;
+        element.style.opacity = String(track.fromOpacity);
+      }
+      if (!tracks.length) { job.timer = setTimeout(() => finishUndoMotion(job), 0); return; }
+      if (tracks.every(track => typeof track.element.animate === "function")) {
+        try {
+          for (const track of tracks) {
+            track.element.style.transform = track.to;
+            track.element.style.opacity = String(track.toOpacity);
+            const animation = track.element.animate([
+              { transform: track.from, opacity: track.fromOpacity },
+              { transform: track.to, opacity: track.toOpacity }
+            ], { duration: UNDO_TIME, easing: UNDO_EASING, fill: "both" });
+            job.animations.push(animation);
+            animation.onfinish = () => {
+              if (undoMotionIsCurrent(job) && --job.pending === 0) finishUndoMotion(job);
+            };
+          }
+          job.timer = setTimeout(() => finishUndoMotion(job), UNDO_TIME + 80);
+          return;
+        } catch (error) {
+          for (const animation of job.animations) { animation.onfinish = null; animation.cancel(); }
+          job.animations = [];
+          for (const track of tracks) {
+            track.element.style.transform = track.from;
+            track.element.style.opacity = String(track.fromOpacity);
+          }
+        }
+      }
+      // Web Animations非対応でも開始位置を描画してから、全タイルを同時に動かす。
+      job.frames.push(requestAnimationFrame(() => {
+        if (!undoMotionIsCurrent(job)) return;
+        job.frames.push(requestAnimationFrame(() => {
+          if (!undoMotionIsCurrent(job)) return;
+          for (const track of tracks) {
+            track.element.style.transition = "transform " + UNDO_TIME + "ms " + UNDO_EASING +
+              ", opacity " + UNDO_TIME + "ms ease-out";
+            track.element.style.transform = track.to;
+            track.element.style.opacity = String(track.toOpacity);
+          }
+          job.timer = setTimeout(() => finishUndoMotion(job), UNDO_TIME + 32);
+        }));
+      }));
+    }
+
+    function restoreBoardWithMotion(snapshot, currentBoard) {
+      const current = currentBoard.flat();
+      const positions = undoPositions();
+      const layout = getUndoLayout(snapshot, current.map(tile => tile ? tile.value : 0));
+      const visuals = new Map();
+      // DOMを書き換える前に読み取りをまとめ、途中のscaleや位置もそのまま引き継ぐ。
+      current.forEach((tile, index) => {
+        if (!tile) return;
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(tile.element) : tile.element.style;
+        const opacity = style.opacity === "" || style.opacity === undefined ? 1 : Number(style.opacity);
+        visuals.set(tile.element, {
+          transform: style.transform && style.transform !== "none" ? style.transform : undoTransform(positions[index]),
+          opacity: Number.isFinite(opacity) ? opacity : 1
+        });
+      });
+      const restored = createEmptyBoard(), tracks = [];
+      const ghosts = new Set(current.filter(Boolean).map(tile => tile.element));
+      function restoreTile(origin, source, reuse) {
+        const row = Math.floor(origin / 4), col = origin % 4, value = snapshot.board[row][col];
+        const existing = current[source];
+        const visual = existing ? visuals.get(existing.element) : null;
+        const element = reuse ? existing.element : createTileElement(value, row, col, false, positions[source]);
+        if (reuse) ghosts.delete(element);
+        restored[row][col] = { value, element };
+        tracks.push({
+          element, from: visual ? visual.transform : undoTransform(positions[source]),
+          to: undoTransform(positions[origin]), fromOpacity: reuse ? visual.opacity : 0, toOpacity: 1
+        });
+      }
+      if (layout) {
+        for (const [destination, origins] of layout) {
+          for (const origin of origins) restoreTile(origin, destination, origins.length === 1);
+        }
+      } else {
+        snapshot.board.flat().forEach((value, index) => {
+          if (value !== null) restoreTile(index, index, !!current[index] && current[index].value === value);
+        });
+      }
+      // 合体後の数字と新しい2・4は、復元したタイルの後ろで自然に消す。
+      for (const element of ghosts) {
+        const visual = visuals.get(element);
+        tracks.push({ element, from: visual.transform, to: visual.transform, fromOpacity: visual.opacity, toOpacity: 0 });
+      }
+      boardData = restored;
+      startUndoMotion(tracks, ghosts);
     }
 
 
@@ -1457,7 +1677,8 @@ document.addEventListener(
       value,
       row,
       col,
-      isNew
+      isNew,
+      initialPosition
     ) {
 
       const element =
@@ -1470,7 +1691,7 @@ document.addEventListener(
 
 
       const position =
-        getPosition(
+        initialPosition || getPosition(
           row,
           col
         );
@@ -1821,6 +2042,7 @@ document.addEventListener(
     function newGame() {
 
       aiStop();
+      cancelUndoMotion();
       gameRevision++;
 
       /*
@@ -2215,7 +2437,8 @@ document.addEventListener(
           board: oldBoard.map(function (row) { return row.map(function (tile) { return tile ? tile.value : null; }); }),
           score: scoreBeforeMove,
           deleteUses: deleteUses,
-          gameOver: false
+          gameOver: false,
+          direction: direction
         };
       }
 
