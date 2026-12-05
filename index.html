@@ -3130,7 +3130,7 @@ document.addEventListener(
 
 
 // Lightweight two-ply expectimax; simulation never mutates the real board.
-const aiDirs = ["left","down","right","up"];
+const aiDirs = ["left","down","right"];
 const aiWeights = [1,2,3,4,8,7,6,5,9,10,11,12,16,15,14,13];
 // 矢印の先ほど小さくする。横は下から → ← → ←、縦はすべて ↑。
 const aiOrderLines = [
@@ -3149,6 +3149,19 @@ function aiSim(b,d) {
     }
   }
   return out.some((n,i)=>n!==b[i])?out:null;
+}
+function aiAllowedMoves(b){
+  const moves=[];
+  for(const direction of aiDirs){
+    const next=aiSim(b,direction);
+    if(next)moves.push({direction,board:next});
+  }
+  // 左・下・右で盤面が変わらないときだけ、上への移動を許可する。
+  if(!moves.length){
+    const next=aiSim(b,"up");
+    if(next)moves.push({direction:"up",board:next});
+  }
+  return moves;
 }
 function aiEval(b){
   let empty=0, smooth=0, merge=0, order=0, weighted=0;
@@ -3173,20 +3186,19 @@ function aiEval(b){
     }
   }
   if(!empty&&!merge)return -100000;
-  // 並びは優先度として評価する。詰みを避けるために必要な手は制限しない。
+  // 並び・空きマス・合体候補・左下の最大タイルをまとめて評価する。
   return empty*32+weighted*1.5-smooth*4+merge*7-order*24+(b[12]===max?65:-65);
 }
 function aiChoose(){
   const b=boardData.flat().map(t=>t?t.value:0);
   let bestDir=null,bestValue=-Infinity;
-  for(const d of aiDirs){
-    const next=aiSim(b,d);if(!next)continue;
+  for(const {direction:d,board:next} of aiAllowedMoves(b)){
     let sum=0,count=0;
     for(let i=0;i<16;i++)if(!next[i]){
       for(const n of [2,4]){
         const spawned=next.slice();spawned[i]=n;
         let future=-100000;
-        for(const dd of aiDirs){const candidate=aiSim(spawned,dd);if(candidate)future=Math.max(future,aiEval(candidate));}
+        for(const {board:candidate} of aiAllowedMoves(spawned))future=Math.max(future,aiEval(candidate));
         sum+=future*(n===2?0.9:0.1);
       }
       count++;
