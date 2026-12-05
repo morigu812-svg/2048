@@ -720,11 +720,11 @@ body.dark-mode #saveStatus { color: #c9dce2; }
   <option value="3">3手先</option>
   <option value="4">4手先</option>
   <option value="5">5手先</option>
-  <option value="6">6手先</option>
+  <option value="6">6手先（最大・全候補）</option>
 </select>
 <label for="aiSpeed">速度</label><select id="aiSpeed"><option value="600">ゆっくり</option><option value="250" selected>標準</option><option value="160">高速</option></select>
 </div>
-<p id="aiHelp" class="ai-help">3〜6手先は候補を絞って探索します。手数が多いほど考える時間が長くなります。</p>
+<p id="aiHelp" class="ai-help">3〜5手先は候補を絞って探索します。最大モデルは全候補を6手先まで考え、スタンダードでは回数制限なく1手戻して最善の出現結果を狙います。計算には時間がかかりますが、途中で停止できます。速度設定は2〜5手先に適用されます。</p>
 <div id="aiStatus" role="status"></div>
   <div class="save-controls" aria-label="セーブデータ管理">
     <button id="exportSaveButton" type="button">↓ セーブを書き出す</button>
@@ -3477,8 +3477,238 @@ function aiComparePriority(a,b){
   return 0;
 }
 
-function* aiSearchPlanSteps(b,depth=2){
+// Exact maximum profile. Every legal move and every 2/4 spawn position is
+// considered; caches only reuse completed subtrees and never cut branches.
+function* aiMaxPlanSteps(b,depth=6,allowUndo=false){
+  const requestedDepth=Math.max(2,Math.min(6,Math.floor(Number(depth))||6));
+  const before=b.slice();
+  const valueScale=Math.max(1,before.reduce((sum,n)=>sum+n,0));
+  const initialBottom=aiBottomStats(before);
+  const repairMode=initialBottom.disorder>0;
+  const playerCaches=Array.from({length:7},()=>new Map());
+  const chanceCaches=Array.from({length:7},()=>new Map());
+  // Reserve space for higher subtrees even when the many leaf states fill up.
+  const playerLimits=[90000,70000,45000,25000,8000,256,128];
+  const chanceLimits=[65000,40000,25000,12000,2048,128,64];
+  const evaluationCache=new Map();
+  const EVALUATION_LIMIT=20000;
+  const codes=new Map([[0,"\0"]]);
+  const stats={
+    requestedDepth,reachedDepth:0,completedDepth:0,nodes:0,
+    selective:false,exhaustive:true,complete:false,undoAware:!!allowUndo,
+    rootTotal:0,rootCompleted:0,currentDirection:null,
+    cacheHits:0,playerCacheHits:0,chanceCacheHits:0,evaluationCacheHits:0,
+    playerCacheEntries:0,chanceCacheEntries:0,evaluationCacheEntries:0
+  };
+
+  function tick(played){
+    stats.nodes++;
+    stats.reachedDepth=Math.max(stats.reachedDepth,played);
+    return (stats.nodes&127)===0;
+  }
+  function boardKey(board){
+    let key="";
+    for(const value of board){
+      let code=codes.get(value);
+      if(code===undefined){code=String.fromCharCode(Math.round(Math.log2(value)));codes.set(value,code);}
+      key+=code;
+    }
+    return key;
+  }
+  function priority(board,risk=0){
+    const bottom=aiBottomStats(board);
+    return {
+      risk,
+      lost:Math.max(0,initialBottom.mass-bottom.mass)/valueScale,
+      disorder:bottom.disorder/valueScale,
+      count:bottom.count
+    };
+  }
+  function priorityOf(value){
+    return {risk:value.risk,lost:value.lost,disorder:value.disorder,count:value.count};
+  }
+  function evaluate(board,key=boardKey(board)){
+    if(evaluationCache.has(key)){
+      stats.evaluationCacheHits++;
+      return evaluationCache.get(key);
+    }
+    const value={...priority(board),quality:aiEval(board,valueScale),terminal:false};
+    if(evaluationCache.size<EVALUATION_LIMIT){evaluationCache.set(key,value);stats.evaluationCacheEntries++;}
+    return value;
+  }
+  function compareRisk(a,b){
+    const difference=a-b,tolerance=1e-9*Math.max(Math.abs(a),Math.abs(b));
+    return difference < -tolerance ? -1 : difference > tolerance ? 1 : 0;
+  }
+  function compareValues(a,b,immediateA,immediateB){
+    // Survival is always first, including when the bottom row is already sorted.
+    const projected=repairMode?aiComparePriority(a,b):compareRisk(a.risk,b.risk);
+    if(projected)return projected;
+    if(repairMode){
+      const immediate=aiComparePriority(priority(immediateA),priority(immediateB));
+      if(immediate)return immediate;
+    }
+    // Maximum strength uses the actual horizon expectation, not a blend that
+    // discounts the deeper result in favor of the immediate board.
+    if(a.quality>b.quality)return -1;
+    if(a.quality<b.quality)return 1;
+    const immediateQualityA=evaluate(immediateA).quality,immediateQualityB=evaluate(immediateB).quality;
+    return immediateQualityA>immediateQualityB?-1:immediateQualityA<immediateQualityB?1:0;
+  }
+  function accumulated(){return {risk:0,lost:0,disorder:0,count:0,quality:0};}
+  function add(total,value,weight){
+    total.risk+=value.risk*weight;
+    total.lost+=value.lost*weight;
+    total.disorder+=value.disorder*weight;
+    total.count+=value.count*weight;
+    total.quality+=value.quality*weight;
+  }
+  function normalize(total,count){
+    total.risk=Math.min(1,Math.max(0,total.risk/count));
+    total.lost/=count;
+    total.disorder/=count;
+    total.count/=count;
+    total.quality/=count;
+    return total;
+  }
+  function isTerminal(board){
+    let empty=false,occupied=false;
+    for(let index=0;index<16;index++){
+      const value=board[index];
+      if(!value){empty=true;continue;}
+      occupied=true;
+      if((index%4<3&&board[index+1]===value)||(index<12&&board[index+4]===value))return false;
+    }
+    return !occupied||!empty;
+  }
+
+  function* chanceValue(board,remaining,played){
+    if(tick(played))yield stats;
+    const key=boardKey(board),cache=chanceCaches[remaining];
+    if(cache.has(key)){
+      stats.cacheHits++;stats.chanceCacheHits++;
+      return cache.get(key);
+    }
+    const total=accumulated();
+    let emptyCount=0;
+    let bestSafe=null,bestSafeBoard=null,bestAny=null,bestAnyBoard=null;
+    for(let index=0;index<16;index++)if(!board[index]){
+      emptyCount++;
+      for(const tile of [2,4]){
+        const spawned=board.slice();spawned[index]=tile;
+        const value=yield* playerValue(spawned,remaining,played);
+        add(total,value,tile===2?0.9:0.1);
+        if(allowUndo){
+          if(!bestAny||compareValues(value,bestAny,spawned,bestAnyBoard)<0){bestAny=value;bestAnyBoard=spawned;}
+          if(!value.terminal&&(!bestSafe||compareValues(value,bestSafe,spawned,bestSafeBoard)<0)){
+            bestSafe=value;bestSafeBoard=spawned;
+          }
+        }
+        if(tick(played))yield stats;
+      }
+    }
+    const result=emptyCount?(allowUndo?(bestSafe||bestAny):normalize(total,emptyCount)):
+      (yield* playerValue(board,remaining,played));
+    if(cache.size<chanceLimits[remaining]){
+      cache.set(key,result);stats.chanceCacheEntries++;
+    }
+    return result;
+  }
+
+  function* playerValue(board,remaining,played){
+    if(tick(played))yield stats;
+    const key=boardKey(board),cache=playerCaches[remaining];
+    if(cache.has(key)){
+      stats.cacheHits++;stats.playerCacheHits++;
+      return cache.get(key);
+    }
+    if(remaining===0){
+      const value=isTerminal(board)?{...priority(board,1),quality:-100000,terminal:true}:evaluate(board,key);
+      if(cache.size<playerLimits[remaining]){cache.set(key,value);stats.playerCacheEntries++;}
+      return value;
+    }
+    const moves=aiAllowedMoves(board);
+    let best=null,bestBoard=null;
+    if(!moves.length){
+      best={...priority(board,1),quality:-100000,terminal:true};
+    } else {
+      for(const move of moves){
+        if(tick(played+1))yield stats;
+        // Every player move includes its mandatory spawn, including the last
+        // move at the horizon. The remaining-zero state is evaluated without
+        // choosing an additional player move.
+        const value=yield* chanceValue(move.board,remaining-1,played+1);
+        if(!best||compareValues(value,best,move.board,bestBoard)<0){
+          best=value;bestBoard=move.board;
+        }
+      }
+      // The continuation may be terminal later; this flag describes only
+      // the current state so Undo does not confuse it with a fatal spawn.
+      best={...best,terminal:false};
+    }
+    if(cache.size<playerLimits[remaining]){
+      cache.set(key,best);stats.playerCacheEntries++;
+    }
+    return best;
+  }
+
+  const roots=aiAllowedMoves(before);
+  stats.rootTotal=roots.length;
+  let bestPlan=null,bestValue=null,bestBoard=null;
+  for(const move of roots){
+    stats.currentDirection=move.direction;
+    if(tick(1))yield stats;
+    const outcomes=[],total=accumulated();
+    let emptyCount=0;
+    let bestSafe=null,bestSafeBoard=null,bestAny=null,bestAnyBoard=null;
+    for(let index=0;index<16;index++)if(!move.board[index]){
+      emptyCount++;
+      for(const tile of [2,4]){
+        const spawned=move.board.slice();spawned[index]=tile;
+        const value=yield* playerValue(spawned,requestedDepth-1,1);
+        const weight=tile===2?0.9:0.1;
+        outcomes.push({index,tile,quality:value.quality,weight,terminal:value.terminal,priority:priorityOf(value)});
+        add(total,value,weight);
+        if(allowUndo){
+          if(!bestAny||compareValues(value,bestAny,spawned,bestAnyBoard)<0){bestAny=value;bestAnyBoard=spawned;}
+          if(!value.terminal&&(!bestSafe||compareValues(value,bestSafe,spawned,bestSafeBoard)<0)){
+            bestSafe=value;bestSafeBoard=spawned;
+          }
+        }
+        if(tick(1))yield stats;
+      }
+    }
+    const expected=emptyCount?normalize(total,emptyCount):evaluate(move.board);
+    const value=allowUndo&&emptyCount?(bestSafe||bestAny):expected;
+    if(!bestPlan||compareValues(value,bestValue,move.board,bestBoard)<0){
+      bestValue=value;bestBoard=move.board;
+      bestPlan={
+        direction:move.direction,before,moved:move.board,outcomes,valueScale,
+        depth:requestedDepth,repairMode,maximum:true,undoAware:!!allowUndo,stats,
+        priority:priorityOf(value),immediatePriority:priority(move.board),quality:value.quality,
+        expectedQuality:expected.quality
+      };
+    }
+    stats.rootCompleted++;
+    // Expose a completion checkpoint between root directions as well.
+    yield stats;
+  }
+  stats.complete=true;
+  stats.completedDepth=roots.length?requestedDepth:0;
+  stats.currentDirection=null;
+  return bestPlan;
+}
+
+function aiMaxPlan(b,depth=6,allowUndo=false){
+  const search=aiMaxPlanSteps(b,depth,allowUndo);
+  let next=search.next();
+  while(!next.done)next=search.next();
+  return next.value;
+}
+
+function* aiSearchPlanSteps(b,depth=2,allowUndo=false){
   const requestedDepth=Math.max(2,Math.min(6,Math.floor(Number(depth))||2));
+  if(requestedDepth===6)return yield* aiMaxPlanSteps(b,requestedDepth,allowUndo);
   const before=b.slice();
   const valueScale=Math.max(1,before.reduce((sum,n)=>sum+n,0));
   const initialBottom=aiBottomStats(before);
@@ -3633,8 +3863,8 @@ function* aiSearchPlanSteps(b,depth=2){
   return bestPlan;
 }
 
-function aiSearchPlan(b,depth=2){
-  const search=aiSearchPlanSteps(b,depth);
+function aiSearchPlan(b,depth=2,allowUndo=false){
+  const search=aiSearchPlanSteps(b,depth,allowUndo);
   let next=search.next();
   while(!next.done)next=search.next();
   return next.value;
@@ -3660,6 +3890,29 @@ function aiFindSpawnOutcome(plan,b){
   return plan.outcomes.find(outcome=>outcome.index===index&&outcome.tile===b[index])||null;
 }
 function aiShouldUndo(plan,actual){
+  if(plan.depth===6){
+    // 最大モデルでは、出現確率や点差を理由に良い結果を諦めない。
+    // 最善と同点の結果は必ず受け入れ、失敗を避けられない局面は終了する。
+    const safe=plan.outcomes.filter(outcome=>!outcome.terminal&&outcome.weight>0);
+    if(!safe.length)return false;
+    if(actual.terminal)return true;
+    const compare=(a,b)=>{
+      const aPriority=a.priority||{risk:0,lost:0,disorder:0,count:0};
+      const bPriority=b.priority||{risk:0,lost:0,disorder:0,count:0};
+      const risk=aiComparePriority({risk:aPriority.risk,lost:0,disorder:0,count:0},
+        {risk:bPriority.risk,lost:0,disorder:0,count:0});
+      if(risk)return risk;
+      if(plan.repairMode){
+        const priority=aiComparePriority(aPriority,bPriority);
+        if(priority)return priority;
+      }
+      const tolerance=1e-9*Math.max(1,Math.abs(a.quality),Math.abs(b.quality));
+      return a.quality>b.quality+tolerance?-1:a.quality<b.quality-tolerance?1:0;
+    };
+    let best=safe[0];
+    for(let i=1;i<safe.length;i++)if(compare(safe[i],best)<0)best=safe[i];
+    return compare(best,actual)<0;
+  }
   let totalWeight=0,safeWeight=0,safeQuality=0,betterWeight=0;
   for(const outcome of plan.outcomes){
     totalWeight+=outcome.weight;
@@ -3699,19 +3952,43 @@ try {
 const AI_MAX_UNDOS=2;
 let aiRunning=false,aiStepping=false,aiTimer=null;
 let aiPendingMove=null,aiRetryKey=null,aiRetryCount=0;
+let aiRetryPlan=null;
 let aiSearchJob=null,aiSearchSerial=0;
 function aiGetDepth(){
   const depth=Number(aiDepth.value);
   return Number.isInteger(depth)&&depth>=2&&depth<=6?depth:2;
 }
+function aiUpdateModelUI(){
+  aiSpeed.disabled=aiGetDepth()===6;
+  aiSpeed.title=aiSpeed.disabled?"最大モデルは思考と移動が完了すると次の手へ進みます":"";
+}
+function aiNextDelay(){
+  // 最大モデルでは観戦用の待ち時間を入れず、移動完了だけを待つ。
+  return aiGetDepth()===6?16:Number(aiSpeed.value);
+}
+function aiRetryLabel(depth=aiGetDepth()){
+  return depth===6?aiRetryCount+"回・最善の出現待ち":aiRetryCount+"/"+AI_MAX_UNDOS;
+}
+function aiReportProgress(job,stats){
+  if(!aiSearchIsCurrent(job)||job.depth!==6||!stats||!Number.isFinite(stats.nodes))return;
+  const now=Date.now();
+  if(job.lastProgress&&now-job.lastProgress<200)return;
+  job.lastProgress=now;
+  aiStatus.textContent="AI: 最大モデルで6手先を全候補探索中（"+
+    stats.nodes.toLocaleString("ja-JP")+"局面）"+
+    (aiBottomStats(job.boardValues).disorder>0?"・最下段の並びを修正":"");
+}
 function aiWorkerSource(){
   const constants="const aiDirs="+JSON.stringify(aiDirs)+";\n"+
     "const aiWeights="+JSON.stringify(aiWeights)+";\n"+
     "const aiOrderLines="+JSON.stringify(aiOrderLines)+";\n";
-  const functions=[aiSim,aiAllowedMoves,aiEval,aiBottomStats,aiComparePriority,aiSearchPlanSteps,aiSearchPlan];
+  const functions=[aiSim,aiAllowedMoves,aiEval,aiBottomStats,aiComparePriority,aiMaxPlanSteps,aiSearchPlanSteps,aiSearchPlan];
   return '"use strict";\n'+constants+functions.map(fn=>fn.toString()).join("\n")+
     "\nself.onmessage=function(event){const request=event.data;try{"+
-    "self.postMessage({id:request.id,plan:aiSearchPlan(request.board,request.depth)});"+
+    "const search=aiSearchPlanSteps(request.board,request.depth,request.allowUndo===true);let next=search.next(),last=Date.now();"+
+    "while(!next.done){const now=Date.now();if(request.depth===6&&now-last>=250){"+
+    "self.postMessage({id:request.id,progress:next.value});last=now;}next=search.next();}"+
+    "self.postMessage({id:request.id,plan:next.value});"+
     "}catch(error){self.postMessage({id:request.id,error:true});}};";
 }
 function aiDisposeSearch(job){
@@ -3747,13 +4024,14 @@ function aiFinishSearch(job,plan){
   }
   const key=JSON.stringify([gameMode,job.depth,plan.before,score,deleteUses]);
   if(key!==aiRetryKey){aiRetryKey=key;aiRetryCount=0;}
+  aiRetryPlan=job.depth===6?{key,plan}:null;
   aiStatus.textContent="AI: "+({left:"←",right:"→",up:"↑",down:"↓"}[plan.direction])+
-    "（"+job.depth+"手先"+(plan.repairMode?"・最下段優先":"")+"）"+
-    (aiRetryCount?"（やり直し "+aiRetryCount+"/"+AI_MAX_UNDOS+"）":"");
+    "（"+(job.depth===6?"最大・6手先":job.depth+"手先")+(plan.repairMode?"・最下段優先":"")+"）"+
+    (aiRetryCount?"（やり直し "+aiRetryLabel(job.depth)+"）":"");
   requestMove(plan.direction);
   if(!moving){aiStop();return;}
   aiPendingMove={plan,mode:gameMode,revision:gameRevision,resultBoard:boardData,undo:undoSnapshot};
-  aiTimer=setTimeout(aiTick,Number(aiSpeed.value));
+  aiTimer=setTimeout(aiTick,aiNextDelay());
 }
 function aiSearchFailed(job){
   if(!aiSearchIsCurrent(job))return;
@@ -3770,6 +4048,7 @@ function aiPumpSearch(job){
     do {
       const next=job.iterator.next();
       if(next.done){aiFinishSearch(job,next.value);return;}
+      if(job.depth===6)aiReportProgress(job,next.value);
     } while(now()-start<8);
     job.timer=setTimeout(()=>aiPumpSearch(job),0);
   } catch(error) {aiSearchFailed(job);}
@@ -3780,7 +4059,7 @@ function aiStartFallback(job){
   job.fallbackStarted=true;
   try {
     // Workerが使えなくても深さを下げず、短い処理に分けて操作を受け付ける。
-    job.iterator=aiSearchPlanSteps(job.boardValues,job.depth);
+    job.iterator=aiSearchPlanSteps(job.boardValues,job.depth,job.mode==="standard");
     job.timer=setTimeout(()=>aiPumpSearch(job),0);
   } catch(error) {aiSearchFailed(job);}
 }
@@ -3792,6 +4071,7 @@ function aiStartWorker(job){
     worker.onmessage=event=>{
       if(!aiSearchIsCurrent(job)||job.worker!==worker||event.data.id!==job.id)return;
       if(event.data.error){aiStartFallback(job);return;}
+      if(event.data.progress){aiReportProgress(job,event.data.progress);return;}
       aiFinishSearch(job,event.data.plan);
     };
     worker.onerror=event=>{
@@ -3801,24 +4081,33 @@ function aiStartWorker(job){
     worker.onmessageerror=()=>{
       if(aiSearchIsCurrent(job)&&job.worker===worker)aiStartFallback(job);
     };
-    worker.postMessage({id:job.id,board:job.boardValues,depth:job.depth});
+    worker.postMessage({id:job.id,board:job.boardValues,depth:job.depth,allowUndo:job.mode==="standard"});
   } catch(error) {aiStartFallback(job);}
 }
 function aiStop(){
+  const wasActive=aiRunning||aiStepping;
   aiRunning=false;aiStepping=false;clearTimeout(aiTimer);aiTimer=null;
   aiCancelSearch();
   aiPendingMove=null;aiRetryKey=null;aiRetryCount=0;
+  aiRetryPlan=null;
   aiToggle.textContent="▶ AI自動プレイ";aiToggle.setAttribute("aria-pressed","false");
+  if(wasActive)aiStatus.textContent="AI: 停止しました";
 }
 function aiPlayOne(){
   if(aiSearchJob||moving||moveQueue.length||deleteMode||messageElement.textContent)return false;
   const job={
     id:++aiSearchSerial,depth:aiGetDepth(),revision:gameRevision,mode:gameMode,
     boardValues:aiReadBoard(),boardReference:boardData,score,deleteUses,undo:undoSnapshot,
-    worker:null,url:null,iterator:null,timer:null,fallbackStarted:false
+    worker:null,url:null,iterator:null,timer:null,fallbackStarted:false,lastProgress:0
   };
   aiSearchJob=job;
-  aiStatus.textContent="AI: "+job.depth+"手先を考え中"+
+  const retryKey=JSON.stringify([job.mode,job.depth,job.boardValues,job.score,job.deleteUses]);
+  if(job.depth===6&&aiRetryPlan&&aiRetryPlan.key===retryKey){
+    // 巻き戻し後の同じ盤面は、完了済みの全候補探索を再利用する。
+    aiFinishSearch(job,aiRetryPlan.plan);
+    return true;
+  }
+  aiStatus.textContent="AI: "+(job.depth===6?"最大モデルで6手先を全候補探索中":job.depth+"手先を考え中")+
     (aiBottomStats(job.boardValues).disorder>0?"（最下段の並びを修正）":"");
   if(job.depth===2)aiStartFallback(job);
   else aiStartWorker(job);
@@ -3833,13 +4122,13 @@ function aiReviewMove(){
      pending.resultBoard!==boardData||pending.undo!==undoSnapshot)return "invalid";
   const actual=aiFindSpawnOutcome(pending.plan,aiReadBoard());
   if(!actual)return "invalid";
-  if(gameMode==="standard"&&pending.undo&&aiRetryCount<AI_MAX_UNDOS&&
+  if(gameMode==="standard"&&pending.undo&&(pending.plan.depth===6||aiRetryCount<AI_MAX_UNDOS)&&
      aiShouldUndo(pending.plan,actual)&&undoLastMove()){
     aiRetryCount++;
-    aiStatus.textContent="AI: ↶ 1手戻しました（やり直し "+aiRetryCount+"/"+AI_MAX_UNDOS+"）";
+    aiStatus.textContent="AI: ↶ 1手戻しました（やり直し "+aiRetryLabel(pending.plan.depth)+"）";
     return "retry";
   }
-  aiRetryKey=null;aiRetryCount=0;
+  aiRetryKey=null;aiRetryCount=0;aiRetryPlan=null;
   return "accepted";
 }
 function aiTick(){
@@ -3850,17 +4139,20 @@ function aiTick(){
   if(!moving&&!moveQueue.length){
     // GAME OVERでも、AIの直前の手なら停止する前に巻き戻しを検討する。
     const review=aiReviewMove();
-    if(review==="invalid"||(review==="accepted"&&aiStepping)){aiStop();return;}
+    if(review==="invalid"){aiStop();return;}
+    if(review==="accepted"&&aiStepping){
+      aiStop();aiStatus.textContent="AI: 1手進めました";return;
+    }
     if(messageElement.textContent){aiStop();return;}
     if(review!=="retry"){
       if(!aiPlayOne())aiStop();
       return;
     }
   }
-  aiTimer=setTimeout(aiTick,Number(aiSpeed.value));
+  aiTimer=setTimeout(aiTick,aiNextDelay());
 }
 aiToggle.addEventListener("click",()=>{
-  if(aiRunning){aiStop();return;}
+  if(aiRunning||aiStepping){aiStop();return;}
   aiStop();
   if(messageElement.textContent||deleteMode)return;
   aiRunning=true;aiToggle.textContent="■ AI停止";aiToggle.setAttribute("aria-pressed","true");aiTick();
@@ -3868,19 +4160,21 @@ aiToggle.addEventListener("click",()=>{
 aiStep.addEventListener("click",()=>{
   aiStop();
   if(messageElement.textContent||deleteMode)return;
-  aiStepping=true;aiTick();
+  aiStepping=true;aiToggle.textContent="■ AI停止";aiToggle.setAttribute("aria-pressed","true");aiTick();
 });
 aiDepth.addEventListener("change",()=>{
   const resume=aiRunning;
   aiStop();
   const depth=aiGetDepth();
   aiDepth.value=String(depth);
+  aiUpdateModelUI();
   try {localStorage.setItem(AI_DEPTH_KEY,String(depth));} catch(error) {}
-  aiStatus.textContent="AI: "+depth+"手先に変更しました";
+  aiStatus.textContent="AI: "+(depth===6?"最大モデル（6手先・全候補）":depth+"手先")+"に変更しました";
   if(resume&&!messageElement.textContent&&!deleteMode){
     aiRunning=true;aiToggle.textContent="■ AI停止";aiToggle.setAttribute("aria-pressed","true");aiTick();
   }
 });
+aiUpdateModelUI();
 for(const el of [newGameButton,modeSelect,undoButton,importSaveButton,secretButton])el.addEventListener("click",aiStop,true);
 modeSelect.addEventListener("change",aiStop,true);
 importSaveInput.addEventListener("change",aiStop,true);
