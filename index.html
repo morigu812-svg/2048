@@ -3132,6 +3132,11 @@ document.addEventListener(
 // Lightweight two-ply expectimax; simulation never mutates the real board.
 const aiDirs = ["left","down","right","up"];
 const aiWeights = [1,2,3,4,8,7,6,5,9,10,11,12,16,15,14,13];
+// 矢印の先ほど小さくする。横は下から → ← → ←、縦はすべて ↑。
+const aiOrderLines = [
+  [12,13,14,15], [11,10,9,8], [4,5,6,7], [3,2,1,0],
+  [12,8,4,0], [13,9,5,1], [14,10,6,2], [15,11,7,3]
+];
 function aiSim(b,d) {
   const out = Array(16).fill(0);
   for(let i=0;i<4;i++){
@@ -3148,18 +3153,28 @@ function aiSim(b,d) {
 function aiEval(b){
   let empty=0, smooth=0, merge=0, order=0, weighted=0;
   const max=Math.max(...b);
+  const levels=b.map(n=>n?Math.log2(n):0);
   for(let i=0;i<16;i++){
     const n=b[i]; if(!n){empty++;continue;}
-    const l=Math.log2(n);
+    const l=levels[i];
     weighted+=l*aiWeights[i];
     for(const j of [i%4<3?i+1:-1,i<12?i+4:-1]){
-      if(j>=0&&b[j]){smooth+=Math.abs(l-Math.log2(b[j]));if(n===b[j])merge++;}
+      if(j>=0&&b[j]){smooth+=Math.abs(l-levels[j]);if(n===b[j])merge++;}
     }
-    if(i>=12&&i<15&&b[i+1]>n)order+=Math.log2(b[i+1])-l;
-    if(i<12&&b[i+4]&&n>b[i+4])order+=l-Math.log2(b[i+4]);
+  }
+  for(const line of aiOrderLines){
+    let previous=0;
+    for(const i of line){
+      const level=levels[i];
+      // 空きマスを挟んでも実際のタイル同士を比べ、同じ数字は減点しない。
+      if(!level)continue;
+      if(previous&&level>previous)order+=level-previous;
+      previous=level;
+    }
   }
   if(!empty&&!merge)return -100000;
-  return empty*32+weighted*1.5-smooth*4+merge*7-order*14+(b[12]===max?65:-65);
+  // 並びは優先度として評価する。詰みを避けるために必要な手は制限しない。
+  return empty*32+weighted*1.5-smooth*4+merge*7-order*24+(b[12]===max?65:-65);
 }
 function aiChoose(){
   const b=boardData.flat().map(t=>t?t.value:0);
