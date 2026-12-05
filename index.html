@@ -690,6 +690,11 @@ body.dark-mode #saveStatus { color: #c9dce2; }
     <button id="themeButton" type="button" aria-pressed="false">☾ ダーク</button>
   </div>
 
+  <div class="save-controls" aria-label="2048 AI">
+<button id="aiToggle" type="button" aria-pressed="false">▶ AI自動プレイ</button>
+<button id="aiStep" type="button">AIで1手</button>
+<label for="aiSpeed">速度</label><select id="aiSpeed"><option value="600">ゆっくり</option><option value="250" selected>標準</option><option value="160">高速</option></select>
+</div><div id="aiStatus" role="status"></div>
   <div class="save-controls" aria-label="セーブデータ管理">
     <button id="exportSaveButton" type="button">↓ セーブを書き出す</button>
     <button id="importSaveButton" type="button">↑ セーブを読み込む</button>
@@ -3122,6 +3127,89 @@ document.addEventListener(
     /* =========================
        初期化
     ========================= */
+
+
+// Lightweight two-ply expectimax; simulation never mutates the real board.
+const aiDirs = ["left","down","right","up"];
+const aiWeights = [1,2,3,4,8,7,6,5,9,10,11,12,16,15,14,13];
+function aiSim(b,d) {
+  const out = Array(16).fill(0);
+  for(let i=0;i<4;i++){
+    const ids=Array.from({length:4},(_,j)=>d==="left"?i*4+j:d==="right"?i*4+3-j:d==="up"?j*4+i:(3-j)*4+i);
+    const v=ids.map(k=>b[k]).filter(Boolean);
+    let p=0;
+    for(let j=0;j<v.length;j++){
+      let n=v[j]; if(n===v[j+1]){n*=2;j++;}
+      out[ids[p++]]=n;
+    }
+  }
+  return out.some((n,i)=>n!==b[i])?out:null;
+}
+function aiEval(b){
+  let empty=0, smooth=0, merge=0, order=0, weighted=0;
+  const max=Math.max(...b);
+  for(let i=0;i<16;i++){
+    const n=b[i]; if(!n){empty++;continue;}
+    const l=Math.log2(n);
+    weighted+=l*aiWeights[i];
+    for(const j of [i%4<3?i+1:-1,i<12?i+4:-1]){
+      if(j>=0&&b[j]){smooth+=Math.abs(l-Math.log2(b[j]));if(n===b[j])merge++;}
+    }
+    if(i>=12&&i<15&&b[i+1]>n)order+=Math.log2(b[i+1])-l;
+    if(i<12&&b[i+4]&&n>b[i+4])order+=l-Math.log2(b[i+4]);
+  }
+  if(!empty&&!merge)return -100000;
+  return empty*32+weighted*1.5-smooth*4+merge*7-order*14+(b[12]===max?65:-65);
+}
+function aiChoose(){
+  const b=boardData.flat().map(t=>t?t.value:0);
+  let bestDir=null,bestValue=-Infinity;
+  for(const d of aiDirs){
+    const next=aiSim(b,d);if(!next)continue;
+    let sum=0,count=0;
+    for(let i=0;i<16;i++)if(!next[i]){
+      for(const n of [2,4]){
+        const spawned=next.slice();spawned[i]=n;
+        let future=-100000;
+        for(const dd of aiDirs){const candidate=aiSim(spawned,dd);if(candidate)future=Math.max(future,aiEval(candidate));}
+        sum+=future*(n===2?0.9:0.1);
+      }
+      count++;
+    }
+    const value=0.25*aiEval(next)+0.75*(count?sum/count:aiEval(next));
+    if(value>bestValue){bestValue=value;bestDir=d;}
+  }
+  return bestDir;
+}
+const aiToggle=document.getElementById("aiToggle"), aiStep=document.getElementById("aiStep"), aiSpeed=document.getElementById("aiSpeed"), aiStatus=document.getElementById("aiStatus");
+let aiRunning=false,aiTimer=null;
+function aiStop(){
+  aiRunning=false;clearTimeout(aiTimer);aiTimer=null;
+  aiToggle.textContent="▶ AI自動プレイ";aiToggle.setAttribute("aria-pressed","false");
+}
+function aiPlayOne(){
+  if(moving||moveQueue.length||deleteMode||messageElement.textContent)return false;
+  const d=aiChoose();if(!d)return false;
+  aiStatus.textContent="AI: "+({left:"←",right:"→",up:"↑",down:"↓"}[d]);
+  requestMove(d);return true;
+}
+function aiTick(){
+  if(!aiRunning)return;
+  if(document.hidden||deleteMode||messageElement.textContent){aiStop();return;}
+  if(!moving&&!moveQueue.length&&!aiPlayOne()){aiStop();return;}
+  aiTimer=setTimeout(aiTick,Number(aiSpeed.value));
+}
+aiToggle.addEventListener("click",()=>{
+  if(aiRunning){aiStop();return;}
+  if(messageElement.textContent||deleteMode)return;
+  aiRunning=true;aiToggle.textContent="■ AI停止";aiToggle.setAttribute("aria-pressed","true");aiTick();
+});
+aiStep.addEventListener("click",()=>{aiStop();aiPlayOne();});
+for(const el of [newGameButton,modeSelect,undoButton,importSaveButton])el.addEventListener("click",aiStop,true);
+modeSelect.addEventListener("change",aiStop,true);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)aiStop();});
+document.addEventListener("keydown",e=>{if(["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","w","a","s","d"].includes(e.key))aiStop();},true);
+board.addEventListener("touchstart",aiStop,{passive:true});
 
     bestElement.textContent = best;
     modeSelect.value = gameMode;
