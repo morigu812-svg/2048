@@ -3163,34 +3163,40 @@ function aiAllowedMoves(b){
   }
   return moves;
 }
-function aiEval(b){
+function aiEval(b,valueScale=Math.max(1,b.reduce((sum,n)=>sum+n,0))){
   let empty=0, smooth=0, merge=0, order=0, weighted=0;
   const max=Math.max(...b);
   const levels=b.map(n=>n?Math.log2(n):0);
   for(let i=0;i<16;i++){
     const n=b[i]; if(!n){empty++;continue;}
     const l=levels[i];
-    weighted+=l*aiWeights[i];
+    // 値の大きいタイルほど、蛇行する順番の手前に置くことを重視する。
+    weighted+=n/valueScale*aiWeights[i];
     for(const j of [i%4<3?i+1:-1,i<12?i+4:-1]){
       if(j>=0&&b[j]){smooth+=Math.abs(l-levels[j]);if(n===b[j])merge++;}
     }
   }
   for(const line of aiOrderLines){
-    let previous=0;
+    let previous=-1;
     for(const i of line){
       const level=levels[i];
       // 空きマスを挟んでも実際のタイル同士を比べ、同じ数字は減点しない。
       if(!level)continue;
-      if(previous&&level>previous)order+=level-previous;
-      previous=level;
+      if(previous>=0&&b[i]>b[previous]){
+        // 同じ2倍差でも、大きなタイルの逆転をより強く減点する。
+        order+=level-levels[previous]+32*(b[i]-b[previous])/valueScale;
+      }
+      previous=i;
     }
   }
   if(!empty&&!merge)return -100000;
   // 並び・空きマス・合体候補・左下の最大タイルをまとめて評価する。
-  return empty*32+weighted*1.5-smooth*4+merge*7-order*24+(b[12]===max?65:-65);
+  return empty*32+weighted*96-smooth*4+merge*7-order*24+(b[12]===max?65:-65);
 }
 function aiChoose(){
   const b=boardData.flat().map(t=>t?t.value:0);
+  // 全候補で同じ基準を使い、合体や新しいタイルで評価の物差しを変えない。
+  const valueScale=Math.max(1,b.reduce((sum,n)=>sum+n,0));
   let bestDir=null,bestValue=-Infinity;
   for(const {direction:d,board:next} of aiAllowedMoves(b)){
     let sum=0,count=0;
@@ -3198,12 +3204,12 @@ function aiChoose(){
       for(const n of [2,4]){
         const spawned=next.slice();spawned[i]=n;
         let future=-100000;
-        for(const {board:candidate} of aiAllowedMoves(spawned))future=Math.max(future,aiEval(candidate));
+        for(const {board:candidate} of aiAllowedMoves(spawned))future=Math.max(future,aiEval(candidate,valueScale));
         sum+=future*(n===2?0.9:0.1);
       }
       count++;
     }
-    const value=0.25*aiEval(next)+0.75*(count?sum/count:aiEval(next));
+    const value=0.25*aiEval(next,valueScale)+0.75*(count?sum/count:aiEval(next,valueScale));
     if(value>bestValue){bestValue=value;bestDir=d;}
   }
   return bestDir;
