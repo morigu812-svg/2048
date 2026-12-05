@@ -605,7 +605,22 @@ body.dark-mode .tile.tile-high {
   background: #6b8e9b;
   padding: 10px 8px;
 }
-#saveStatus {
+.ai-controls { align-items: center; }
+.ai-controls label { font-size: 13px; font-weight: bold; }
+.ai-controls select {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: #bbada0;
+  color: white;
+  font: inherit;
+  font-size: 13px;
+}
+body.dark-mode .ai-controls select { background: #565750; color: #f2f0e9; }
+.ai-help { margin: -2px 0 8px; font-size: 12px; line-height: 1.5; }
+#saveStatus, #aiStatus {
   min-height: 18px;
   margin: -4px 0 8px;
   text-align: center;
@@ -690,11 +705,21 @@ body.dark-mode #saveStatus { color: #c9dce2; }
     <button id="themeButton" type="button" aria-pressed="false">☾ ダーク</button>
   </div>
 
-  <div class="save-controls" aria-label="2048 AI">
+  <div class="save-controls ai-controls" aria-label="2048 AI">
 <button id="aiToggle" type="button" aria-pressed="false">▶ AI自動プレイ</button>
 <button id="aiStep" type="button">AIで1手</button>
+<label for="aiDepth">AIモデル</label>
+<select id="aiDepth" aria-describedby="aiHelp">
+  <option value="2" selected>2手先（標準）</option>
+  <option value="3">3手先</option>
+  <option value="4">4手先</option>
+  <option value="5">5手先</option>
+  <option value="6">6手先</option>
+</select>
 <label for="aiSpeed">速度</label><select id="aiSpeed"><option value="600">ゆっくり</option><option value="250" selected>標準</option><option value="160">高速</option></select>
-</div><div id="aiStatus" role="status"></div>
+</div>
+<p id="aiHelp" class="ai-help">3〜6手先は候補を絞って探索します。手数が多いほど考える時間が長くなります。</p>
+<div id="aiStatus" role="status"></div>
   <div class="save-controls" aria-label="セーブデータ管理">
     <button id="exportSaveButton" type="button">↓ セーブを書き出す</button>
     <button id="importSaveButton" type="button">↑ セーブを読み込む</button>
@@ -3139,7 +3164,7 @@ document.addEventListener(
     ========================= */
 
 
-// Lightweight two-ply expectimax; simulation never mutates the real board.
+// Browser-only 2–6 ply search; simulations never mutate the real board.
 const aiDirs = ["left","down","right"];
 const aiWeights = [1,2,3,4,8,7,6,5,9,10,11,12,16,15,14,13];
 // 矢印の先ほど小さくする。横は下から → ← → ←、縦はすべて ↑。
@@ -3203,35 +3228,200 @@ function aiEval(b,valueScale=Math.max(1,b.reduce((sum,n)=>sum+n,0))){
   // 並び・空きマス・合体候補・左下の最大タイルをまとめて評価する。
   return empty*32+weighted*96-smooth*4+merge*7-order*24+(b[12]===max?65:-65);
 }
-function aiReadBoard(){
-  return boardData.flat().map(t=>t?t.value:0);
-}
-function aiChoosePlan(b=aiReadBoard()){
-  // 全候補で同じ基準を使い、合体や新しいタイルで評価の物差しを変えない。
-  const valueScale=Math.max(1,b.reduce((sum,n)=>sum+n,0));
-  let bestPlan=null,bestValue=-Infinity;
-  for(const {direction:d,board:next} of aiAllowedMoves(b)){
-    let sum=0,count=0;
-    const outcomes=[];
-    for(let i=0;i<16;i++)if(!next[i]){
-      for(const n of [2,4]){
-        const spawned=next.slice();spawned[i]=n;
-        const moves=aiAllowedMoves(spawned);
-        let future=-100000;
-        for(const {board:candidate} of moves)future=Math.max(future,aiEval(candidate,valueScale));
-        const weight=n===2?0.9:0.1;
-        sum+=future*weight;
-        outcomes.push({index:i,tile:n,quality:future,weight,terminal:!moves.length});
+function aiBottomStats(b){
+  let mass=0,disorder=0,count=0;
+  for(let left=12;left<16;left++){
+    if(b[left]<128)continue;
+    mass+=b[left];
+    for(let right=left+1;right<16;right++){
+      if(b[right]>=128&&b[right]>b[left]){
+        disorder+=b[right]-b[left];
+        count++;
       }
-      count++;
     }
-    const value=0.25*aiEval(next,valueScale)+0.75*(count?sum/count:aiEval(next,valueScale));
-    if(value>bestValue){
-      bestValue=value;
-      bestPlan={direction:d,before:b,moved:next,outcomes,valueScale};
+  }
+  return {mass,disorder,count};
+}
+
+// Lower risk, lost bottom-row value and disorder take precedence in this order.
+function aiComparePriority(a,b){
+  for(const key of ["risk","lost","disorder","count"]){
+    const difference=a[key]-b[key];
+    const tolerance=1e-9*Math.max(Math.abs(a[key]),Math.abs(b[key]));
+    if(difference < -tolerance)return -1;
+    if(difference > tolerance)return 1;
+  }
+  return 0;
+}
+
+function* aiSearchPlanSteps(b,depth=2){
+  const requestedDepth=Math.max(2,Math.min(6,Math.floor(Number(depth))||2));
+  const before=b.slice();
+  const valueScale=Math.max(1,before.reduce((sum,n)=>sum+n,0));
+  const initialBottom=aiBottomStats(before);
+  const repairMode=initialBottom.disorder>0;
+  const cache=new Map();
+  const CACHE_LIMIT=12000;
+  const stats={requestedDepth,reachedDepth:0,nodes:0,selective:requestedDepth>2,cacheHits:0};
+
+  // Count cheap chance scans as work too, so a fallback can yield promptly.
+  function tick(played){
+    stats.nodes++;
+    stats.reachedDepth=Math.max(stats.reachedDepth,played);
+    return (stats.nodes&127)===0;
+  }
+  function boardValue(board,risk=0){
+    const bottom=aiBottomStats(board);
+    return {
+      risk,
+      lost:Math.max(0,initialBottom.mass-bottom.mass)/valueScale,
+      disorder:bottom.disorder/valueScale,
+      count:bottom.count,
+      quality:risk===1?-100000:aiEval(board,valueScale)
+    };
+  }
+  function priorityOf(value){
+    return {risk:value.risk,lost:value.lost,disorder:value.disorder,count:value.count};
+  }
+  function compareValues(a,b,immediateA=a,immediateB=b){
+    if(repairMode){
+      const projected=aiComparePriority(a,b);
+      if(projected)return projected;
+      const immediate=aiComparePriority(immediateA,immediateB);
+      if(immediate)return immediate;
+    }
+    return a.quality>b.quality?-1:a.quality<b.quality?1:0;
+  }
+  function average(values){
+    const result={risk:0,lost:0,disorder:0,count:0,quality:0};
+    let weight=0;
+    for(const item of values){
+      weight+=item.weight;
+      for(const key of ["risk","lost","disorder","count","quality"]){
+        result[key]+=item.value[key]*item.weight;
+      }
+    }
+    if(weight)for(const key of ["risk","lost","disorder","count","quality"])result[key]/=weight;
+    return result;
+  }
+
+  // Root spawns are exhaustive. Deeper spawns use a representative position
+  // for each tile value, preserving its 0.9 / 0.1 probability explicitly.
+  function* chanceValue(board,remaining,played){
+    const empty=[];
+    for(let i=0;i<16;i++)if(!board[i])empty.push(i);
+    if(!empty.length)return yield* maxValue(board,remaining,played);
+    const selected=[];
+    for(const tile of [2,4]){
+      const candidates=[];
+      let sum=0;
+      for(const index of empty){
+        const spawned=board.slice();
+        spawned[index]=tile;
+        const quality=aiEval(spawned,valueScale);
+        candidates.push({board:spawned,quality});
+        sum+=quality;
+        if(tick(played))yield stats;
+      }
+      const mean=sum/candidates.length;
+      let representative=candidates[0];
+      let distance=Math.abs(representative.quality-mean);
+      for(let i=1;i<candidates.length;i++){
+        const nextDistance=Math.abs(candidates[i].quality-mean);
+        if(nextDistance<distance){representative=candidates[i];distance=nextDistance;}
+      }
+      const value=yield* maxValue(representative.board,remaining,played);
+      selected.push({value,weight:tile===2?0.9:0.1});
+    }
+    return average(selected);
+  }
+
+  function* maxValue(board,remaining,played){
+    if(tick(played))yield stats;
+    const key=remaining+":"+board.join(",");
+    if(cache.has(key)){
+      stats.cacheHits++;
+      return cache.get(key);
+    }
+    const moves=aiAllowedMoves(board);
+    if(!moves.length){
+      const result=boardValue(board,1);
+      if(cache.size<CACHE_LIMIT)cache.set(key,result);
+      return result;
+    }
+    const ranked=[];
+    for(const move of moves){
+      const immediate=boardValue(move.board);
+      ranked.push({move,immediate});
+      if(tick(played+1))yield stats;
+    }
+    // At the final ply all legal moves are evaluated. At deeper plies the
+    // ranking is selective, but every retained branch reaches the horizon.
+    ranked.sort((a,b)=>compareValues(a.immediate,b.immediate));
+    const retained=remaining===1?ranked:ranked.slice(0,2);
+    let best=null,bestImmediate=null;
+    for(const item of retained){
+      let value=item.immediate;
+      if(remaining>1){
+        const projected=yield* chanceValue(item.move.board,remaining-1,played+1);
+        value={...projected,quality:0.25*item.immediate.quality+0.75*projected.quality};
+      }
+      if(!best||compareValues(value,best,item.immediate,bestImmediate)<0){
+        best=value;
+        bestImmediate=item.immediate;
+      }
+    }
+    if(cache.size<CACHE_LIMIT)cache.set(key,best);
+    return best;
+  }
+
+  let bestPlan=null,bestResult=null,bestImmediate=null;
+  for(const move of aiAllowedMoves(before)){
+    const immediate=boardValue(move.board);
+    if(tick(1))yield stats;
+    const outcomes=[];
+    const projectedOutcomes=[];
+    for(let index=0;index<16;index++)if(!move.board[index]){
+      for(const tile of [2,4]){
+        const spawned=move.board.slice();
+        spawned[index]=tile;
+        // Immediate terminal status is independent of the chosen horizon.
+        const terminal=!aiAllowedMoves(spawned).length;
+        const projected=yield* maxValue(spawned,requestedDepth-1,1);
+        const weight=tile===2?0.9:0.1;
+        outcomes.push({index,tile,quality:projected.quality,weight,terminal,priority:priorityOf(projected)});
+        projectedOutcomes.push({value:projected,weight});
+        if(tick(1))yield stats;
+      }
+    }
+    const projected=projectedOutcomes.length?average(projectedOutcomes):immediate;
+    const result={...projected,quality:0.25*immediate.quality+0.75*projected.quality};
+    if(!bestPlan||compareValues(result,bestResult,immediate,bestImmediate)<0){
+      bestResult=result;
+      bestImmediate=immediate;
+      bestPlan={
+        direction:move.direction,before,moved:move.board,outcomes,valueScale,
+        depth:requestedDepth,repairMode,stats,
+        priority:priorityOf(projected),immediatePriority:priorityOf(immediate),
+        quality:result.quality
+      };
     }
   }
   return bestPlan;
+}
+
+function aiSearchPlan(b,depth=2){
+  const search=aiSearchPlanSteps(b,depth);
+  let next=search.next();
+  while(!next.done)next=search.next();
+  return next.value;
+}
+
+function aiReadBoard(){
+  return boardData.flat().map(t=>t?t.value:0);
+}
+function aiChoosePlan(b=aiReadBoard(),depth=2){
+  return aiSearchPlan(b,depth);
 }
 function aiChoose(){
   const plan=aiChoosePlan();
@@ -3258,28 +3448,157 @@ function aiShouldUndo(plan,actual){
   // 手詰まりは救済を試す。普段は差が小さい結果や珍しい好結果を追わない。
   if(actual.terminal)return safeWeight>0;
   if(!safeWeight||safeWeight<totalWeight*0.5)return false;
+  if(plan.repairMode&&actual.priority){
+    const mean={risk:0,lost:0,disorder:0,count:0};
+    let betterPriorityWeight=0,prioritiesDiffer=false;
+    for(const outcome of plan.outcomes){
+      if(outcome.terminal)continue;
+      for(const key of ["risk","lost","disorder","count"]){
+        mean[key]+=outcome.priority[key]*outcome.weight/safeWeight;
+      }
+      const comparison=aiComparePriority(outcome.priority,actual.priority);
+      if(comparison<0)betterPriorityWeight+=outcome.weight;
+      if(comparison!==0)prioritiesDiffer=true;
+    }
+    // 下段の修正を通常点だけで取り消さない。修正状態が同等なら従来の判定。
+    if(prioritiesDiffer)return aiComparePriority(mean,actual.priority)<0&&betterPriorityWeight/totalWeight>=0.25;
+  }
   return safeQuality/safeWeight-actual.quality>=24&&betterWeight/totalWeight>=0.25;
 }
 const aiToggle=document.getElementById("aiToggle"), aiStep=document.getElementById("aiStep"), aiSpeed=document.getElementById("aiSpeed"), aiStatus=document.getElementById("aiStatus");
+const aiDepth=document.getElementById("aiDepth");
+const AI_DEPTH_KEY="2048-ai-depth";
+aiDepth.value="2";
+try {
+  const savedDepth=Number(localStorage.getItem(AI_DEPTH_KEY));
+  if(Number.isInteger(savedDepth)&&savedDepth>=2&&savedDepth<=6)aiDepth.value=String(savedDepth);
+} catch(error) {}
 const AI_MAX_UNDOS=2;
 let aiRunning=false,aiStepping=false,aiTimer=null;
 let aiPendingMove=null,aiRetryKey=null,aiRetryCount=0;
+let aiSearchJob=null,aiSearchSerial=0;
+function aiGetDepth(){
+  const depth=Number(aiDepth.value);
+  return Number.isInteger(depth)&&depth>=2&&depth<=6?depth:2;
+}
+function aiWorkerSource(){
+  const constants="const aiDirs="+JSON.stringify(aiDirs)+";\n"+
+    "const aiWeights="+JSON.stringify(aiWeights)+";\n"+
+    "const aiOrderLines="+JSON.stringify(aiOrderLines)+";\n";
+  const functions=[aiSim,aiAllowedMoves,aiEval,aiBottomStats,aiComparePriority,aiSearchPlanSteps,aiSearchPlan];
+  return '"use strict";\n'+constants+functions.map(fn=>fn.toString()).join("\n")+
+    "\nself.onmessage=function(event){const request=event.data;try{"+
+    "self.postMessage({id:request.id,plan:aiSearchPlan(request.board,request.depth)});"+
+    "}catch(error){self.postMessage({id:request.id,error:true});}};";
+}
+function aiDisposeSearch(job){
+  clearTimeout(job.timer);job.timer=null;job.iterator=null;
+  if(job.worker){
+    const worker=job.worker;job.worker=null;
+    worker.onmessage=null;worker.onerror=null;worker.onmessageerror=null;
+    try {worker.terminate();} catch(error) {}
+  }
+  if(job.url){URL.revokeObjectURL(job.url);job.url=null;}
+}
+function aiCancelSearch(){
+  aiSearchSerial++;
+  const job=aiSearchJob;aiSearchJob=null;
+  if(job)aiDisposeSearch(job);
+}
+function aiSearchIsCurrent(job){
+  return aiSearchJob===job&&job.id===aiSearchSerial;
+}
+function aiFinishSearch(job,plan){
+  if(!aiSearchIsCurrent(job))return;
+  const current=aiReadBoard();
+  const valid=(aiRunning||aiStepping)&&!document.hidden&&!deleteMode&&!moving&&
+    !moveQueue.length&&!messageElement.textContent&&job.revision===gameRevision&&
+    job.mode===gameMode&&job.depth===aiGetDepth()&&job.boardReference===boardData&&
+    job.score===score&&job.deleteUses===deleteUses&&job.undo===undoSnapshot&&
+    current.every((value,index)=>value===job.boardValues[index]);
+  aiDisposeSearch(job);aiSearchJob=null;
+  if(!valid||!plan||plan.depth!==job.depth||
+     !plan.before.every((value,index)=>value===current[index])||
+     !aiAllowedMoves(current).some(move=>move.direction===plan.direction)){
+    aiStop();return;
+  }
+  const key=JSON.stringify([gameMode,job.depth,plan.before,score,deleteUses]);
+  if(key!==aiRetryKey){aiRetryKey=key;aiRetryCount=0;}
+  aiStatus.textContent="AI: "+({left:"←",right:"→",up:"↑",down:"↓"}[plan.direction])+
+    "（"+job.depth+"手先"+(plan.repairMode?"・最下段優先":"")+"）"+
+    (aiRetryCount?"（やり直し "+aiRetryCount+"/"+AI_MAX_UNDOS+"）":"");
+  requestMove(plan.direction);
+  if(!moving){aiStop();return;}
+  aiPendingMove={plan,mode:gameMode,revision:gameRevision,resultBoard:boardData,undo:undoSnapshot};
+  aiTimer=setTimeout(aiTick,Number(aiSpeed.value));
+}
+function aiSearchFailed(job){
+  if(!aiSearchIsCurrent(job))return;
+  aiStop();
+  aiStatus.textContent="AIの計算に失敗しました。もう一度AIを開始してください。";
+}
+function aiPumpSearch(job){
+  if(!aiSearchIsCurrent(job))return;
+  if(document.hidden||deleteMode){aiStop();return;}
+  job.timer=null;
+  const now=()=>typeof performance!=="undefined"?performance.now():Date.now();
+  const start=now();
+  try {
+    do {
+      const next=job.iterator.next();
+      if(next.done){aiFinishSearch(job,next.value);return;}
+    } while(now()-start<8);
+    job.timer=setTimeout(()=>aiPumpSearch(job),0);
+  } catch(error) {aiSearchFailed(job);}
+}
+function aiStartFallback(job){
+  if(!aiSearchIsCurrent(job)||job.fallbackStarted)return;
+  aiDisposeSearch(job);
+  job.fallbackStarted=true;
+  try {
+    // Workerが使えなくても深さを下げず、短い処理に分けて操作を受け付ける。
+    job.iterator=aiSearchPlanSteps(job.boardValues,job.depth);
+    job.timer=setTimeout(()=>aiPumpSearch(job),0);
+  } catch(error) {aiSearchFailed(job);}
+}
+function aiStartWorker(job){
+  if(typeof Worker!=="function"){aiStartFallback(job);return;}
+  try {
+    job.url=URL.createObjectURL(new Blob([aiWorkerSource()],{type:"text/javascript"}));
+    const worker=new Worker(job.url);job.worker=worker;
+    worker.onmessage=event=>{
+      if(!aiSearchIsCurrent(job)||job.worker!==worker||event.data.id!==job.id)return;
+      if(event.data.error){aiStartFallback(job);return;}
+      aiFinishSearch(job,event.data.plan);
+    };
+    worker.onerror=event=>{
+      if(event.preventDefault)event.preventDefault();
+      if(aiSearchIsCurrent(job)&&job.worker===worker)aiStartFallback(job);
+    };
+    worker.onmessageerror=()=>{
+      if(aiSearchIsCurrent(job)&&job.worker===worker)aiStartFallback(job);
+    };
+    worker.postMessage({id:job.id,board:job.boardValues,depth:job.depth});
+  } catch(error) {aiStartFallback(job);}
+}
 function aiStop(){
   aiRunning=false;aiStepping=false;clearTimeout(aiTimer);aiTimer=null;
+  aiCancelSearch();
   aiPendingMove=null;aiRetryKey=null;aiRetryCount=0;
   aiToggle.textContent="▶ AI自動プレイ";aiToggle.setAttribute("aria-pressed","false");
 }
 function aiPlayOne(){
-  if(moving||moveQueue.length||deleteMode||messageElement.textContent)return false;
-  const plan=aiChoosePlan();if(!plan)return false;
-  const key=JSON.stringify([gameMode,plan.before,score,deleteUses]);
-  if(key!==aiRetryKey){aiRetryKey=key;aiRetryCount=0;}
-  aiStatus.textContent="AI: "+({left:"←",right:"→",up:"↑",down:"↓"}[plan.direction])+
-    (aiRetryCount?"（やり直し "+aiRetryCount+"/"+AI_MAX_UNDOS+"）":"");
-  requestMove(plan.direction);
-  if(!moving)return false;
-  // AI自身が始めた、この移動の結果だけを巻き戻し対象にする。
-  aiPendingMove={plan,mode:gameMode,revision:gameRevision,resultBoard:boardData,undo:undoSnapshot};
+  if(aiSearchJob||moving||moveQueue.length||deleteMode||messageElement.textContent)return false;
+  const job={
+    id:++aiSearchSerial,depth:aiGetDepth(),revision:gameRevision,mode:gameMode,
+    boardValues:aiReadBoard(),boardReference:boardData,score,deleteUses,undo:undoSnapshot,
+    worker:null,url:null,iterator:null,timer:null,fallbackStarted:false
+  };
+  aiSearchJob=job;
+  aiStatus.textContent="AI: "+job.depth+"手先を考え中"+
+    (aiBottomStats(job.boardValues).disorder>0?"（最下段の並びを修正）":"");
+  if(job.depth===2)aiStartFallback(job);
+  else aiStartWorker(job);
   return true;
 }
 function aiReviewMove(){
@@ -3304,12 +3623,16 @@ function aiTick(){
   aiTimer=null;
   if(!aiRunning&&!aiStepping)return;
   if(document.hidden||deleteMode){aiStop();return;}
+  if(aiSearchJob)return;
   if(!moving&&!moveQueue.length){
     // GAME OVERでも、AIの直前の手なら停止する前に巻き戻しを検討する。
     const review=aiReviewMove();
     if(review==="invalid"||(review==="accepted"&&aiStepping)){aiStop();return;}
     if(messageElement.textContent){aiStop();return;}
-    if(review!=="retry"&&!aiPlayOne()){aiStop();return;}
+    if(review!=="retry"){
+      if(!aiPlayOne())aiStop();
+      return;
+    }
   }
   aiTimer=setTimeout(aiTick,Number(aiSpeed.value));
 }
@@ -3323,6 +3646,17 @@ aiStep.addEventListener("click",()=>{
   aiStop();
   if(messageElement.textContent||deleteMode)return;
   aiStepping=true;aiTick();
+});
+aiDepth.addEventListener("change",()=>{
+  const resume=aiRunning;
+  aiStop();
+  const depth=aiGetDepth();
+  aiDepth.value=String(depth);
+  try {localStorage.setItem(AI_DEPTH_KEY,String(depth));} catch(error) {}
+  aiStatus.textContent="AI: "+depth+"手先に変更しました";
+  if(resume&&!messageElement.textContent&&!deleteMode){
+    aiRunning=true;aiToggle.textContent="■ AI停止";aiToggle.setAttribute("aria-pressed","true");aiTick();
+  }
 });
 for(const el of [newGameButton,modeSelect,undoButton,importSaveButton,secretButton])el.addEventListener("click",aiStop,true);
 modeSelect.addEventListener("change",aiStop,true);
