@@ -792,6 +792,7 @@ body.dark-mode #saveStatus { color: #c9dce2; }
 
 
   <div id="message"></div>
+  <p id="offlineStatus" role="status" aria-live="polite" style="text-align:center;font-size:12px;line-height:1.5;margin:4px 0 0;opacity:.78"></p>
 
 </div>
 
@@ -4198,6 +4199,58 @@ board.addEventListener("touchstart",aiStop,{passive:true});
 
 );
 
+</script>
+
+<script>
+(function () {
+  const status=document.getElementById("offlineStatus");
+  const appScope=new URL("./",location.href).href;
+  const workerURL=new URL("sw.js",appScope).href;
+  let ready=false,failed=false,preparing=false;
+  function render(){
+    if(ready)status.textContent=navigator.onLine===false?"● オフラインプレイ中（通信不要）":"✓ オフラインプレイ対応済み";
+    else if(failed)status.textContent="オフライン未準備：オンラインで再読み込みしてください。";
+    else if(navigator.onLine===false)status.textContent="初回のみオンラインで開いてください。";
+    else status.textContent="オフラインプレイを準備中…";
+  }
+  if(!("serviceWorker" in navigator)||!window.isSecureContext){
+    status.textContent="このブラウザではオフライン保存に対応していません。";
+    return;
+  }
+  function markReady(){ready=true;failed=false;render();}
+  function checkController(){
+    if(navigator.serviceWorker.controller&&navigator.serviceWorker.controller.scriptURL===workerURL)markReady();
+  }
+  async function prepare(){
+    checkController();
+    if(preparing||navigator.onLine===false){render();return;}
+    preparing=true;
+    try{
+      const reg=await navigator.serviceWorker.register(workerURL,{scope:appScope,updateViaCache:"none"});
+      function watch(worker){
+        if(!worker)return;
+        function stateChanged(){
+          if(worker.state==="activated")markReady();
+          else if(worker.state==="redundant"&&!reg.active&&!ready){failed=true;render();}
+        }
+        worker.addEventListener("statechange",stateChanged);
+        stateChanged();
+      }
+      if(reg.active)markReady();
+      watch(reg.installing||reg.waiting);
+      reg.addEventListener("updatefound",()=>watch(reg.installing));
+      navigator.serviceWorker.ready.then(active=>{if(active.scope===appScope)markReady();}).catch(()=>{});
+    }catch(error){
+      checkController();
+      if(!ready)failed=true;
+    }finally{preparing=false;render();}
+  }
+  navigator.serviceWorker.addEventListener("controllerchange",checkController);
+  window.addEventListener("online",()=>{render();if(!ready)prepare();});
+  window.addEventListener("offline",render);
+  render();
+  prepare();
+})();
 </script>
 
 </body>
